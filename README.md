@@ -1,8 +1,8 @@
-# Game Bar para Omarchy
+# omarchy game bar
 
 Overlay al estilo de la Game Bar de Windows, hecho como plugin nativo de `omarchy-shell` (Quickshell) y pensado para usarse con el mando Xbox, aunque también responde a teclado y ratón. Se abre encima de juegos a pantalla completa sin mover ventanas: los widgets flotan en dos columnas del mismo ancho a los bordes, el fondo recibe una opacidad simple del 10 % y el centro queda despejado.
 
-![Game Bar](preview.png)
+![omarchy game bar](preview.png)
 
 ## Funcionalidades
 

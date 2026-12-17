@@ -1655,7 +1655,7 @@ Item {
     GlobalShortcut {
         appid: "oscar.gamebar"
         name: "toggle"
-        description: "Toggle Game Bar"
+        description: "Toggle omarchy game bar"
         onPressed: {
             if (root.shell && typeof root.shell.toggle === "function") root.shell.toggle("oscar.gamebar", "{}")
             else if (root.opened) root.dismiss()
