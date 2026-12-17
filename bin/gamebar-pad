@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""Daemon de mando para el overlay Game Bar.
+
+Lee un mando Xbox (xpad) por evdev y traduce sus eventos a lineas JSON por
+stdout. Acepta ordenes JSON por linea en stdin. En modo pasivo (sin EVIOCGRAB)
+solo escucha el boton Guia; bajo peticion captura el mando en exclusiva.
+"""
+
+import argparse
+import array
+import errno
+import fcntl
+import glob
+import json
+import os
+import select
+import struct
+import sys
+import time
+
+# Tipos y codigos evdev
+EV_KEY = 1
+EV_ABS = 3
+
+BTN_SOUTH = 304
+BTN_EAST = 305
+BTN_TL = 310
+BTN_TR = 311
+BTN_SELECT = 314
+BTN_START = 315
+BTN_MODE = 316
+BTN_THUMBL = 317
+BTN_THUMBR = 318
+
+ABS_X = 0
+ABS_Y = 1
+ABS_Z = 2
+ABS_RZ = 5
+ABS_HAT0X = 16
+ABS_HAT0Y = 17
+
+EVIOCGRAB = 0x40044590  # _IOW('E', 0x90, int)
+EVENT_STRUCT = struct.Struct("@llHHi")
+EVENT_SIZE = EVENT_STRUCT.size  # 24 bytes en 64-bit
+
+FALLBACK_RANGES = {
+    ABS_X: (-32768, 32767),
+    ABS_Y: (-32768, 32767),
+    ABS_Z: (0, 1023),
+    ABS_RZ: (0, 1023),
+    ABS_HAT0X: (-1, 1),
+    ABS_HAT0Y: (-1, 1),
+}
+
+BUTTON_ACTIONS = {
+    BTN_SOUTH: "accept",
+    BTN_EAST: "back",
+    BTN_TL: "lb",
+    BTN_TR: "rb",
+    BTN_MODE: "guide",
+}
+
+TRIGGER_AXES = {ABS_Z: "lt", ABS_RZ: "rt"}
+TRIGGER_CODE = {"lt": ABS_Z, "rt": ABS_RZ}
+
+NAV_REPEAT_DELAY = 0.350
+NAV_REPEAT_INTERVAL = 0.110
+TRIGGER_REPEAT_DELAY = 0.350
+TRIGGER_REPEAT_INTERVAL = 0.090
+TRIGGER_PRESS = 0.35
+TRIGGER_RELEASE = 0.25
+STICK_DEADZONE = 0.35
+STICK_REARM = 0.20
+
+
+def eviocgabs(axis):
+    return (2 << 30) | (24 << 16) | (0x45 << 8) | (0x40 + axis)
+
+
+def read_sysfs_info(dev_path):
+    base = os.path.basename(dev_path)
+    root = os.path.join("/sys/class/input", base, "device")
+
+    def rd(rel):
+        try:
+            with open(os.path.join(root, rel), "r", encoding="utf-8", errors="replace") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    return rd("name"), rd("id/vendor"), rd("id/product"), rd("phys")
+
+
+class GameBarPad:
+    def __init__(self, device=None, exit_with_stdin=False, debug=False):
+        self.device_arg = device
+        self.exit_with_stdin = exit_with_stdin
+        self.debug_enabled = debug
+        self.running = True
+        self.stdin_buf = b""
+        self.dev_buf = b""
+
+        self.fd = None
+        self.dev_path = None
+        self.pad_name = None
+        self.ranges = {}
+        self.axes = {}
+
+        self.announced_disconnected = False
+        self.next_scan = 0.0
+
+        self.ttl_ms = 5000.0
+        self.last_heartbeat = 0.0
+
+        self.grabbed = False
+        self.grab_requested = False
+        self.release_pending = False
+        self.release_wait_started = None
+        self.next_grab_attempt = 0.0
+        self.next_release_attempt = 0.0
+        self.stdin_closed = False
+
+        self.pressed_keys = set()
+        self.nav_dir = None
+        self.next_nav_rep = None
+        self.stick_dir = None
+        self.stick_armed = self._fresh_armed()
+        self.triggers = self._fresh_triggers()
+
+    # ------------------------------------------------------------------ utils
+    def dbg(self, msg):
+        if self.debug_enabled:
+            try:
+                sys.stderr.write("[gamebar-pad] " + msg + "\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+    def emit(self, obj):
+        try:
+            line = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            self.running = False
+        except Exception as exc:
+            self.dbg("emit error: %r" % (exc,))
+
+    def emit_input(self, action, rep, direction=None):
+        obj = {"v": 1, "t": "input", "a": action, "rep": bool(rep)}
+        if direction is not None:
+            obj["d"] = direction
+        self.emit(obj)
+
+    @staticmethod
+    def _fresh_armed():
+        return {"left": True, "right": True, "up": True, "down": True}
+
+    @staticmethod
+    def _fresh_triggers():
+        return {
+            "lt": {"pressed": False, "next": None},
+            "rt": {"pressed": False, "next": None},
+        }
+
+    # ------------------------------------------------------------- device I/O
+    def find_candidates(self):
+        scored = []
+        for path in glob.glob("/dev/input/event*"):
+            name, vendor, product, phys = read_sysfs_info(path)
+            if not name:
+                continue
+            low = name.lower()
+            # Acepta "Xbox"/"X-Box" (mando virtual de Sunshine:
+            # "Sunshine (libvirtualhid) X-Box Series Controller") y excluye
+            # el mando virtual de Steam ("X-Box 360 pad").
+            normalized = low.replace("-", "")
+            if "xbox" not in normalized:
+                continue
+            if "xbox 360 pad" in normalized and "sunshine" not in low:
+                continue
+            score = 0
+            if vendor.lower() == "045e":
+                score += 2
+            if phys.startswith("usb-") or phys.startswith("bluetooth"):
+                score += 1
+            scored.append((-score, path))
+        scored.sort()
+        return [p for _, p in scored]
+
+    def open_device(self, path):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            self.dbg("no se puede abrir %s: %s" % (path, exc))
+            return False
+
+        name, vendor, product, phys = read_sysfs_info(path)
+        self.fd = fd
+        self.dev_path = path
+        self.pad_name = name or "unknown"
+        self.dev_buf = b""
+        self.ranges = {}
+
+        for axis in (ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_HAT0X, ABS_HAT0Y):
+            lo, hi = FALLBACK_RANGES[axis]
+            buf = array.array("i", [0] * 6)
+            try:
+                fcntl.ioctl(fd, eviocgabs(axis), buf, True)
+                if buf[2] > buf[1]:
+                    lo, hi = int(buf[1]), int(buf[2])
+            except OSError:
+                pass
+            self.ranges[axis] = (lo, hi)
+
+        self.reset_device_state()
+        self.announced_disconnected = False
+        self.dbg("abierto %s (%s) vendor=%s product=%s phys=%s" % (
+            path, self.pad_name, vendor, product, phys))
+        self.emit({"v": 1, "t": "hello", "pad": self.pad_name, "dev": path})
+        return True
+
+    def disconnect(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.dbg("mando desconectado")
+        self.fd = None
+        self.dev_path = None
+        self.pad_name = None
+        self.dev_buf = b""
+        self.ranges = {}
+        self.reset_device_state()
+        self.emit({"v": 1, "t": "pad", "connected": False})
+        self.announced_disconnected = True
+        self.next_scan = time.monotonic() + 1.0
+
+    def reset_device_state(self):
+        self.grabbed = False
+        self.grab_requested = False
+        self.release_pending = False
+        self.next_grab_attempt = 0.0
+        self.next_release_attempt = 0.0
+        self.pressed_keys = set()
+        self.nav_dir = None
+        self.next_nav_rep = None
+        self.stick_dir = None
+        self.stick_armed = self._fresh_armed()
+        self.triggers = self._fresh_triggers()
+        self.axes = {}
+        for axis, (lo, hi) in self.ranges.items():
+            if axis in (ABS_Z, ABS_RZ):
+                self.axes[axis] = lo
+            elif axis in (ABS_HAT0X, ABS_HAT0Y):
+                self.axes[axis] = 0
+            else:
+                self.axes[axis] = (lo + hi) / 2.0
+        self.last_heartbeat = 0.0
+        self.ttl_ms = 5000.0
+
+    def reset_logical(self):
+        self.pressed_keys = set()
+        self.nav_dir = None
+        self.next_nav_rep = None
+        self.stick_dir = None
+        self.stick_armed = self._fresh_armed()
+        self.triggers = self._fresh_triggers()
+
+    def attempt_connect(self, now):
+        if self.device_arg:
+            paths = [self.device_arg]
+        else:
+            paths = self.find_candidates()
+        for path in paths:
+            if self.open_device(path):
+                return True
+        return False
+
+    # ------------------------------------------------------------- state logic
+    def normalize_trigger(self, axis):
+        lo, hi = self.ranges.get(axis, FALLBACK_RANGES[axis])
+        if hi <= lo:
+            return 0.0
+        val = self.axes.get(axis, lo)
+        norm = (val - lo) / float(hi - lo)
+        if norm < 0.0:
+            return 0.0
+        if norm > 1.0:
+            return 1.0
+        return norm
+
+    def normalized_axis(self, axis):
+        lo, hi = self.ranges.get(axis, FALLBACK_RANGES[axis])
+        half = (hi - lo) / 2.0
+        if half <= 0:
+            return 0.0
+        center = (lo + hi) / 2.0
+        return (self.axes.get(axis, center) - center) / half
+
+    def is_neutral(self):
+        if self.pressed_keys:
+            return False
+        if self.axes.get(ABS_HAT0X, 0) != 0 or self.axes.get(ABS_HAT0Y, 0) != 0:
+            return False
+        for axis in (ABS_X, ABS_Y):
+            lo, hi = self.ranges.get(axis, FALLBACK_RANGES[axis])
+            half = (hi - lo) / 2.0
+            center = (lo + hi) / 2.0
+            if abs(self.axes.get(axis, center) - center) > 0.25 * half:
+                return False
+        for axis in (ABS_Z, ABS_RZ):
+            if self.normalize_trigger(axis) >= 0.25:
+                return False
+        return True
+
+    def try_grab(self, now):
+        if self.fd is None or self.grabbed or not self.grab_requested:
+            return
+        if now < self.next_grab_attempt:
+            return
+        if not self.is_neutral():
+            return
+        try:
+            fcntl.ioctl(self.fd, EVIOCGRAB, 1)
+        except OSError as exc:
+            err = exc.errno
+            msg = "EVIOCGRAB: %s" % (exc.strerror or str(exc))
+            self.dbg("grab fallido: %s (errno %s)" % (msg, err))
+            self.emit({"v": 1, "t": "error", "msg": msg})
+            self.next_grab_attempt = now + 0.5
+            return
+
+        self.grabbed = True
+        self.grab_requested = False
+        self.release_pending = False
+        self.release_wait_started = None
+        self.next_release_attempt = 0.0
+        self.reset_logical()
+        self.dbg("grab ok (%s)" % self.dev_path)
+        self.emit({"v": 1, "t": "state", "grab": True})
+
+    def try_release(self, now):
+        if self.fd is None or not self.grabbed or not self.release_pending:
+            return
+        if self.pressed_keys:
+            # Si un release se pierde, no dejar el mando capturado para siempre:
+            # tras 250 ms se suelta igualmente y se limpia el estado lógico.
+            if self.release_wait_started is None:
+                self.release_wait_started = now
+                return
+            if now - self.release_wait_started < 0.25:
+                return
+            self.dbg("release forzado con teclas pendientes: %r" % (self.pressed_keys,))
+            self.pressed_keys.clear()
+        self.release_wait_started = None
+        if now < self.next_release_attempt:
+            return
+        try:
+            fcntl.ioctl(self.fd, EVIOCGRAB, 0)
+        except OSError as exc:
+            err = exc.errno
+            msg = "EVIOCGRAB: %s" % (exc.strerror or str(exc))
+            self.dbg("release fallido: %s (errno %s)" % (msg, err))
+            self.emit({"v": 1, "t": "error", "msg": msg})
+            self.next_release_attempt = now + 0.5
+            return
+
+        self.grabbed = False
+        self.release_pending = False
+        self.release_wait_started = None
+        self.grab_requested = False
+        self.next_grab_attempt = 0.0
+        self.reset_logical()
+        self.dbg("release ok")
+        self.emit({"v": 1, "t": "state", "grab": False})
+
+    def update_trigger(self, code, now):
+        name = TRIGGER_AXES[code]
+        st = self.triggers[name]
+        norm = self.normalize_trigger(code)
+        if not st["pressed"]:
+            if norm >= TRIGGER_PRESS:
+                st["pressed"] = True
+                st["next"] = now + TRIGGER_REPEAT_DELAY
+                self.emit_input(name, False)
+        else:
+            if norm < TRIGGER_RELEASE:
+                st["pressed"] = False
+                st["next"] = None
+
+    def update_stick(self):
+        nx = self.normalized_axis(ABS_X)
+        ny = self.normalized_axis(ABS_Y)
+        armed = self.stick_armed
+        prev = self.stick_dir
+
+        # Rearmar direcciones que no estan activas al bajar del 20%
+        for d, mag in (("left", abs(nx)), ("right", abs(nx)),
+                       ("up", abs(ny)), ("down", abs(ny))):
+            if d != prev and mag < STICK_REARM:
+                armed[d] = True
+
+        raw = None
+        raw_mag = 0.0
+        if abs(nx) >= abs(ny):
+            raw_mag = abs(nx)
+            if raw_mag >= STICK_DEADZONE:
+                raw = "right" if nx > 0 else "left"
+        else:
+            raw_mag = abs(ny)
+            if raw_mag >= STICK_DEADZONE:
+                raw = "down" if ny > 0 else "up"
+
+        def dir_active_mag(d):
+            if d in ("left", "right"):
+                return abs(nx)
+            return abs(ny)
+
+        new_dir = prev
+        if raw is None:
+            new_dir = None
+        elif raw == prev:
+            new_dir = prev
+        else:
+            if armed.get(raw, False):
+                new_dir = raw
+            elif prev is not None and dir_active_mag(prev) >= STICK_DEADZONE:
+                new_dir = prev
+            else:
+                new_dir = None
+
+        if prev is not None and new_dir != prev:
+            armed[prev] = dir_active_mag(prev) < STICK_REARM
+        if new_dir is not None and new_dir != prev:
+            armed[new_dir] = False
+
+        self.stick_dir = new_dir
+
+    def update_nav(self, now):
+        hx = self.axes.get(ABS_HAT0X, 0)
+        hy = self.axes.get(ABS_HAT0Y, 0)
+        dpad = None
+        if hx != 0:
+            dpad = "left" if hx < 0 else "right"
+        elif hy != 0:
+            dpad = "up" if hy < 0 else "down"
+
+        new_dir = dpad if dpad is not None else self.stick_dir
+        if new_dir != self.nav_dir:
+            self.nav_dir = new_dir
+            if new_dir is not None:
+                self.next_nav_rep = now + NAV_REPEAT_DELAY
+                self.emit_input("nav", False, new_dir)
+            else:
+                self.next_nav_rep = None
+
+    def check_repeats(self, now):
+        if not self.grabbed:
+            return
+        if (self.nav_dir is not None and self.next_nav_rep is not None
+                and now >= self.next_nav_rep):
+            self.emit_input("nav", True, self.nav_dir)
+            self.next_nav_rep += NAV_REPEAT_INTERVAL
+            if self.next_nav_rep < now:
+                self.next_nav_rep = now + NAV_REPEAT_INTERVAL
+        for name in ("lt", "rt"):
+            st = self.triggers[name]
+            if (st["pressed"] and st["next"] is not None
+                    and now >= st["next"]):
+                self.emit_input(name, True)
+                st["next"] += TRIGGER_REPEAT_INTERVAL
+                if st["next"] < now:
+                    st["next"] = now + TRIGGER_REPEAT_INTERVAL
+
+    def check_timers(self, now):
+        if self.fd is None:
+            return
+        if self.grabbed:
+            if not self.release_pending:
+                if now - self.last_heartbeat > self.ttl_ms / 1000.0:
+                    self.dbg("ttl expirado, release automatico")
+                    self.release_pending = True
+            if self.release_pending:
+                self.try_release(now)
+            if self.grabbed:
+                self.check_repeats(now)
+        elif self.grab_requested:
+            self.try_grab(now)
+
+    # ------------------------------------------------------------ event input
+    def handle_event(self, ev_type, code, value, now):
+        if ev_type == EV_KEY:
+            if value == 1:
+                self.pressed_keys.add(code)
+                if self.grabbed:
+                    action = BUTTON_ACTIONS.get(code)
+                    if action:
+                        self.emit_input(action, False)
+                elif code == BTN_MODE:
+                    # Modo pasivo: solo Guia
+                    self.emit_input("guide", False)
+            elif value == 0:
+                self.pressed_keys.discard(code)
+                if (self.grabbed and self.release_pending
+                        and not self.pressed_keys):
+                    self.try_release(now)
+            # value == 2 se ignora
+        elif ev_type == EV_ABS:
+            if code in self.ranges:
+                self.axes[code] = value
+            if not self.grabbed or code not in self.ranges:
+                return
+            if code in TRIGGER_AXES:
+                self.update_trigger(code, now)
+            elif code in (ABS_X, ABS_Y):
+                self.update_stick()
+                self.update_nav(now)
+            elif code in (ABS_HAT0X, ABS_HAT0Y):
+                self.update_nav(now)
+
+    def read_events(self):
+        fd = self.fd
+        if fd is None:
+            return
+        while self.running and self.fd is not None:
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                break
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                self.dbg("error de lectura: %s" % exc)
+                self.disconnect()
+                return
+            if not chunk:
+                self.disconnect()
+                return
+            self.dev_buf += chunk
+            while len(self.dev_buf) >= EVENT_SIZE:
+                raw = self.dev_buf[:EVENT_SIZE]
+                self.dev_buf = self.dev_buf[EVENT_SIZE:]
+                _sec, _usec, ev_type, code, value = EVENT_STRUCT.unpack(raw)
+                self.dbg("ev type=%d code=%d value=%d" % (ev_type, code, value))
+                self.handle_event(ev_type, code, value, time.monotonic())
+                if self.fd is None or not self.running:
+                    return
+
+    # ------------------------------------------------------------- comandos
+    def process_line(self, raw):
+        try:
+            text = raw.decode("utf-8", errors="strict").strip()
+        except UnicodeDecodeError:
+            return True
+        if not text:
+            return True
+        try:
+            obj = json.loads(text)
+        except (ValueError, TypeError):
+            return True
+        if not isinstance(obj, dict):
+            return True
+        cmd = obj.get("cmd")
+        if not isinstance(cmd, str):
+            return True
+
+        if cmd == "grab":
+            ttl = obj.get("ttl", 5000)
+            if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ttl > 0:
+                self.ttl_ms = float(ttl)
+            else:
+                self.ttl_ms = 5000.0
+            now = time.monotonic()
+            self.last_heartbeat = now
+            if not self.grabbed:
+                if not self.grab_requested:
+                    self.next_grab_attempt = 0.0
+                self.grab_requested = True
+                self.release_pending = False
+            else:
+                # Un grab nuevo cancela cualquier release pendiente (p. ej. si
+                # se cerró y reabrió el overlay antes de soltar B/Guía).
+                self.release_pending = False
+                self.release_wait_started = None
+                self.next_release_attempt = 0.0
+            self.dbg("cmd grab ttl=%sms" % self.ttl_ms)
+        elif cmd == "release":
+            if self.grabbed:
+                self.release_pending = True
+                self.release_wait_started = None
+                self.try_release(time.monotonic())
+            else:
+                self.grab_requested = False
+                self.release_pending = False
+                self.release_wait_started = None
+            self.dbg("cmd release")
+        elif cmd == "quit":
+            self.dbg("cmd quit")
+            self.running = False
+            return False
+        return True
+
+    def process_stdin_data(self, data):
+        self.stdin_buf += data
+        while b"\n" in self.stdin_buf:
+            line, self.stdin_buf = self.stdin_buf.split(b"\n", 1)
+            if not self.process_line(line):
+                return False
+        if len(self.stdin_buf) > 65536:
+            # Descarta basura sin salto de linea para no crecer sin limite
+            self.stdin_buf = b""
+        return True
+
+    # ----------------------------------------------------------------- bucle
+    def compute_timeout(self, now):
+        deadlines = []
+        if self.fd is None:
+            deadlines.append(self.next_scan)
+        elif self.grabbed:
+            if not self.release_pending:
+                deadlines.append(self.last_heartbeat + self.ttl_ms / 1000.0)
+            else:
+                if self.next_release_attempt > now:
+                    deadlines.append(self.next_release_attempt)
+                if self.pressed_keys and self.release_wait_started is not None:
+                    deadlines.append(self.release_wait_started + 0.25)
+            if self.nav_dir is not None and self.next_nav_rep is not None:
+                deadlines.append(self.next_nav_rep)
+            for st in self.triggers.values():
+                if st["pressed"] and st["next"] is not None:
+                    deadlines.append(st["next"])
+        elif self.grab_requested:
+            if self.next_grab_attempt > now:
+                deadlines.append(self.next_grab_attempt)
+        if not deadlines:
+            # Sin vencimientos: dormir hasta que llegue un evento del mando o
+            # de stdin, sin despertar 10 veces por segundo.
+            return None
+        return max(0.0, min(deadlines) - now)
+
+    def run(self):
+        while self.running:
+            now = time.monotonic()
+            if self.fd is None and now >= self.next_scan:
+                if not self.attempt_connect(now):
+                    if not self.announced_disconnected:
+                        self.emit({"v": 1, "t": "pad", "connected": False})
+                        self.announced_disconnected = True
+                        self.dbg("mando no conectado; reintento cada 1 s")
+                    self.next_scan = time.monotonic() + 1.0
+
+            if self.fd is not None:
+                self.check_timers(time.monotonic())
+            if not self.running:
+                break
+
+            timeout = self.compute_timeout(time.monotonic())
+            rlist = []
+            if not self.stdin_closed:
+                rlist.append(0)
+            if self.fd is not None:
+                rlist.append(self.fd)
+            try:
+                ready, _, _ = select.select(rlist, [], [], timeout)
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                self.dbg("select error: %s" % exc)
+                time.sleep(0.01)
+                continue
+
+            # Primero el mando: asi una pulsacion simultanea a un comando
+            # grab/release se refleja en el estado antes de decidir.
+            if self.fd is not None and self.fd in ready:
+                self.read_events()
+
+            if self.running and not self.stdin_closed and 0 in ready:
+                try:
+                    data = os.read(0, 4096)
+                except InterruptedError:
+                    data = None
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        data = None
+                    else:
+                        self.dbg("stdin error: %s" % exc)
+                        data = b""
+                if data == b"":
+                    self.dbg("EOF en stdin")
+                    if self.exit_with_stdin:
+                        self.running = False
+                        break
+                    self.stdin_closed = True
+                elif data:
+                    if not self.process_stdin_data(data):
+                        break
+
+            if self.running and self.fd is not None:
+                self.check_timers(time.monotonic())
+
+        # Cierre limpio: cerrar fd suelta EVIOCGRAB en el kernel
+        if self.fd is not None:
+            fd = self.fd
+            self.fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Daemon de mando para Game Bar")
+    parser.add_argument("--device", default=None, help="fuerza un nodo evdev concreto")
+    parser.add_argument("--exit-with-stdin", action="store_true",
+                        help="sale al recibir EOF en stdin")
+    parser.add_argument("--debug", action="store_true", help="logs a stderr")
+    args = parser.parse_args()
+
+    daemon = GameBarPad(device=args.device,
+                        exit_with_stdin=args.exit_with_stdin,
+                        debug=args.debug)
+    try:
+        return daemon.run()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

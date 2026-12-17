@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Persistencia del layout de widgets del overlay Game Bar.
+
+Subcomandos:
+  save <json>  valida y guarda atomicamente el layout
+  print        imprime el layout actual (o el vacio por defecto)
+  reset        elimina el archivo de layout
+"""
+
+import json
+import math
+import os
+import sys
+import tempfile
+
+
+WIDGETS = ("capture", "spotify", "games", "system", "audio", "performance")
+KNOWN = set(WIDGETS)
+DEFAULT_LAYOUT = {"version": 2, "widgets": {}}
+EMPTY_TEXT = '{"version":2,"widgets":{}}'
+
+
+class LayoutError(Exception):
+    pass
+
+
+def layout_path():
+    override = os.environ.get("GAMEBAR_LAYOUT_FILE")
+    if override:
+        return override
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config"
+    )
+    return os.path.join(base, "omarchy-gamebar", "layout.json")
+
+
+def _reject_constant(value):
+    raise LayoutError("valor JSON no finito no permitido: %s" % value)
+
+
+def _is_number(value):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def parse_layout(raw):
+    try:
+        data = json.loads(raw, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise LayoutError(
+            "JSON invalido (linea %d, columna %d): %s"
+            % (exc.lineno, exc.colno, exc.msg)
+        )
+    except LayoutError:
+        raise
+
+    if not isinstance(data, dict):
+        raise LayoutError("el layout debe ser un objeto JSON")
+    if "widgets" not in data or not isinstance(data["widgets"], dict):
+        raise LayoutError("falta la clave 'widgets' o no es un objeto")
+
+    widgets = {}
+    for name, pos in data["widgets"].items():
+        if name not in KNOWN:
+            continue
+        if not isinstance(pos, dict):
+            raise LayoutError("el widget %r debe ser un objeto con x e y" % name)
+        if "x" not in pos or "y" not in pos:
+            raise LayoutError("el widget %r debe tener x e y" % name)
+        x, y = pos["x"], pos["y"]
+        if not _is_number(x) or not _is_number(y):
+            raise LayoutError(
+                "el widget %r debe tener x e y numericos finitos" % name
+            )
+        widgets[name] = {"x": x, "y": y}
+
+    return {"version": 2, "widgets": widgets}
+
+
+def atomic_write(path, payload):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".layout-", suffix=".tmp", dir=directory
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def cmd_save(raw):
+    try:
+        layout = parse_layout(raw)
+    except LayoutError as exc:
+        sys.stderr.write("gamebar-layout: %s\n" % exc)
+        return 2
+
+    try:
+        atomic_write(layout_path(), layout)
+    except OSError as exc:
+        sys.stderr.write("gamebar-layout: no se pudo guardar: %s\n" % exc)
+        return 1
+    return 0
+
+
+def cmd_print():
+    path = layout_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except FileNotFoundError:
+        sys.stdout.write(EMPTY_TEXT + "\n")
+        sys.stdout.flush()
+        return 0
+    except OSError as exc:
+        sys.stderr.write("gamebar-layout: no se pudo leer %s: %s\n" % (path, exc))
+        return 1
+    sys.stdout.write(content)
+    if not content.endswith("\n"):
+        sys.stdout.write("\n")
+    sys.stdout.flush()
+    return 0
+
+
+def cmd_reset():
+    try:
+        os.unlink(layout_path())
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        sys.stderr.write("gamebar-layout: no se pudo eliminar: %s\n" % exc)
+        return 1
+    return 0
+
+
+def usage():
+    sys.stderr.write(
+        "uso: gamebar-layout save <json> | print | reset\n"
+    )
+
+
+def main(argv):
+    if len(argv) < 2:
+        usage()
+        return 2
+    cmd = argv[1]
+    if cmd == "save":
+        if len(argv) != 3:
+            usage()
+            return 2
+        return cmd_save(argv[2])
+    if cmd == "print":
+        if len(argv) != 2:
+            usage()
+            return 2
+        return cmd_print()
+    if cmd == "reset":
+        if len(argv) != 2:
+            usage()
+            return 2
+        return cmd_reset()
+    usage()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

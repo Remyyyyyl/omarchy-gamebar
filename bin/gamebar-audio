@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Apps que estan sacando sonido (sink-inputs activos) para Game Bar.
+
+Imprime una unica linea JSON:
+{"apps":[{"key","name","volume","muted","media","streams"}],"error":""}
+
+Solo lectura: ejecuta `pactl -f json list sink-inputs` (o usa
+GAMEBAR_PACTL_JSON / GAMEBAR_PACTL_CMD para pruebas).
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+
+PACTL = ["pactl", "-f", "json", "list", "sink-inputs"]
+TIMEOUT = 1.2
+
+NAME_FIELDS = (
+    "application.name",
+    "application.process.binary",
+    "node.name",
+    "media.name",
+)
+
+
+def emit(payload):
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def fail(message):
+    emit({"apps": [], "error": message})
+
+
+def load_json():
+    """Devuelve (datos, error). error es cadena vacia si todo fue bien."""
+    json_path = os.environ.get("GAMEBAR_PACTL_JSON")
+    if json_path:
+        try:
+            with open(json_path, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            return None, "no se pudo leer el JSON de pactl"
+        try:
+            return json.loads(raw), ""
+        except (ValueError, RecursionError):
+            return None, "JSON de pactl invalido"
+
+    cmd = PACTL
+    override = os.environ.get("GAMEBAR_PACTL_CMD")
+    if override:
+        cmd = [override] + PACTL[1:]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            timeout=TIMEOUT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return None, "pactl agoto el tiempo de espera"
+    except FileNotFoundError:
+        return None, "pactl no esta disponible"
+    except OSError:
+        return None, "no se pudo ejecutar pactl"
+
+    if proc.returncode != 0:
+        return None, "pactl fallo (codigo %d)" % proc.returncode
+    try:
+        return json.loads(proc.stdout or ""), ""
+    except (ValueError, RecursionError):
+        return None, "JSON de pactl invalido"
+
+
+def clean_text(value, limit):
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if len(text) > limit:
+        text = text[:limit]
+    return text
+
+
+def get_props(item):
+    props = item.get("properties")
+    return props if isinstance(props, dict) else {}
+
+
+def app_identity(item, index, props):
+    """Devuelve (key, name)."""
+    for field in NAME_FIELDS:
+        value = props.get(field)
+        if value is None:
+            continue
+        key = str(value)
+        if key.strip():
+            name = clean_text(key, 80) or ("App %d" % index)
+            return key, name
+    fallback = "App %d" % index
+    return fallback, fallback
+
+
+def stream_volume(item):
+    vol = item.get("volume")
+    values = []
+    if isinstance(vol, dict):
+        for channel in vol.values():
+            if not isinstance(channel, dict):
+                continue
+            pct = channel.get("value_percent")
+            val = None
+            if isinstance(pct, str):
+                pct = pct.strip()
+                if pct.endswith("%"):
+                    pct = pct[:-1].strip()
+                try:
+                    parsed = float(pct)
+                    if math.isfinite(parsed):
+                        val = parsed / 100.0
+                except ValueError:
+                    val = None
+            if val is None:
+                raw = channel.get("value")
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    try:
+                        parsed = float(raw) / 65536.0
+                        if math.isfinite(parsed):
+                            val = parsed
+                    except (ValueError, OverflowError):
+                        val = None
+            if val is not None:
+                values.append(val)
+    if not values:
+        return 0.0
+    avg = sum(values) / len(values)
+    if not math.isfinite(avg):
+        return 0.0
+    return max(0.0, min(1.0, avg))
+
+
+def stream_media(props):
+    for field in ("media.name", "media.title"):
+        value = props.get(field)
+        if value is None:
+            continue
+        text = clean_text(value, 120)
+        if text:
+            return text
+    return ""
+
+
+def collect(data):
+    groups = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("corked") is True:
+            continue
+        index = item.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            continue
+        props = get_props(item)
+        key, name = app_identity(item, index, props)
+        vol = stream_volume(item)
+        muted = bool(item.get("mute", False))
+        media = stream_media(props)
+
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "key": key,
+                "name": name,
+                "volumes": [],
+                "mutes": [],
+                "media": "",
+                "streams": [],
+            }
+            groups[key] = group
+        group["volumes"].append(vol)
+        group["mutes"].append(muted)
+        if not group["media"] and media:
+            group["media"] = media
+        group["streams"].append(index)
+
+    apps = []
+    for group in groups.values():
+        volumes = group["volumes"]
+        avg = sum(volumes) / len(volumes) if volumes else 0.0
+        if not math.isfinite(avg):
+            avg = 0.0
+        avg = round(max(0.0, min(1.0, avg)), 4)
+        apps.append(
+            {
+                "key": group["key"],
+                "name": group["name"],
+                "volume": avg,
+                "muted": all(group["mutes"]),
+                "media": group["media"],
+                "streams": sorted(group["streams"]),
+            }
+        )
+    apps.sort(key=lambda app: (app["name"].lower(), app["key"]))
+    return apps
+
+
+def main():
+    data, error = load_json()
+    if error:
+        fail(error)
+        return 0
+    if not isinstance(data, list):
+        fail("JSON de pactl inesperado")
+        return 0
+    emit({"apps": collect(data), "error": ""})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

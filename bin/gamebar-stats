@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Metricas del sistema y captura para el overlay Game Bar.
+
+Emite una linea JSON por segundo (flush inmediato) hasta recibir
+SIGTERM/SIGINT. Solo usa la biblioteca estandar de Python 3.
+"""
+
+import glob
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+_running = True
+
+
+def _handle_signal(signum, frame):
+    global _running
+    _running = False
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def read_float(path):
+    txt = read_text(path)
+    if txt is None:
+        return None
+    try:
+        value = float(txt.strip())
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def sleep_interruptible(seconds):
+    """Duerme hasta `seconds` pero sale pronto si llega una senal."""
+    if seconds <= 0:
+        return
+    deadline = time.monotonic() + seconds
+    while _running:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 0.05))
+
+
+# ----------------------------------------------------------------------- CPU
+def sample_cpu():
+    txt = read_text("/proc/stat")
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("cpu "):
+            parts = line.split()[1:]
+            if len(parts) < 4:
+                return None
+            try:
+                vals = [int(x) for x in parts[:8]]
+            except ValueError:
+                return None
+            if len(vals) < 4:
+                return None
+            total = sum(vals)
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            return total, idle
+    return None
+
+
+def cpu_percent(prev, cur):
+    if prev is None or cur is None:
+        return None
+    dt = cur[0] - prev[0]
+    di = cur[1] - prev[1]
+    if dt <= 0:
+        return None
+    pct = 100.0 * (dt - di) / float(dt)
+    if pct < 0.0:
+        pct = 0.0
+    if pct > 100.0:
+        pct = 100.0
+    return round(pct, 1)
+
+
+# -------------------------------------------------------------------- hwmon
+def find_hwmon(name):
+    for path in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        txt = read_text(os.path.join(path, "name"))
+        if txt is not None and txt.strip() == name:
+            return path
+    return None
+
+
+def cpu_temperature():
+    hw = find_hwmon("k10temp")
+    if hw is None:
+        return None
+    val = read_float(os.path.join(hw, "temp1_input"))
+    if val is None:
+        return None
+    return round(val / 1000.0, 1)
+
+
+def gpu_metrics():
+    temp = None
+    power = None
+    hw = find_hwmon("amdgpu")
+    if hw is not None:
+        val = read_float(os.path.join(hw, "temp1_input"))
+        if val is not None:
+            temp = round(val / 1000.0, 1)
+        val = read_float(os.path.join(hw, "power1_average"))
+        if val is not None:
+            power = round(val / 1000000.0, 1)
+
+    busy = None
+    candidates = sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"))
+    # Preferir tarjeta AMD (vendor 0x1002)
+    ordered = []
+    for path in candidates:
+        dev_dir = os.path.dirname(path)
+        vendor = read_text(os.path.join(dev_dir, "vendor"))
+        if vendor is not None and vendor.strip().lower() == "0x1002":
+            ordered.insert(0, path)
+        else:
+            ordered.append(path)
+    for path in ordered:
+        txt = read_text(path)
+        if txt is None:
+            continue
+        try:
+            busy = int(txt.strip())
+            break
+        except ValueError:
+            continue
+    return busy, temp, power
+
+
+# ---------------------------------------------------------------------- RAM
+def ram_metrics():
+    txt = read_text("/proc/meminfo")
+    if not txt:
+        return None, None
+    total_kb = None
+    avail_kb = None
+    for line in txt.splitlines():
+        if line.startswith("MemTotal:"):
+            try:
+                total_kb = int(line.split()[1])
+            except (IndexError, ValueError):
+                pass
+        elif line.startswith("MemAvailable:"):
+            try:
+                avail_kb = int(line.split()[1])
+            except (IndexError, ValueError):
+                pass
+    if total_kb is None or avail_kb is None:
+        return None, None
+    factor = 1024.0 * 1024.0
+    total = round(total_kb / factor, 1)
+    used = round((total_kb - avail_kb) / factor, 1)
+    return used, total
+
+
+# ------------------------------------------------------------------ captura
+def runtime_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % os.getuid())
+
+
+def proc_uptime():
+    txt = read_text("/proc/uptime")
+    if not txt:
+        return None
+    try:
+        return float(txt.split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def proc_start_ticks(pid):
+    txt = read_text("/proc/%d/stat" % pid)
+    if not txt:
+        return None
+    idx = txt.rfind(")")
+    if idx < 0:
+        return None
+    rest = txt[idx + 1:].split()
+    # rest[0] es el campo 3 (state); starttime es el campo 22 -> indice 19
+    if len(rest) < 20:
+        return None
+    try:
+        return int(rest[19])
+    except ValueError:
+        return None
+
+
+def proc_uptime_at(pid):
+    sys_uptime = proc_uptime()
+    ticks = proc_start_ticks(pid)
+    if sys_uptime is None or ticks is None:
+        return None
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError):
+        return None
+    if hz <= 0:
+        return None
+    uptime = sys_uptime - (ticks / float(hz))
+    if uptime < 0:
+        uptime = 0.0
+    return round(uptime, 1)
+
+
+def process_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return os.path.exists("/proc/%d" % pid)
+
+
+def is_recorder_pid(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    for arg in raw.split(b"\x00"):
+        if not arg:
+            continue
+        base = os.path.basename(arg.decode("utf-8", errors="replace"))
+        if base in ("gpu-screen-recorder", "wf-recorder"):
+            return True
+    return False
+
+
+def capture_status(socket_path):
+    replay = False
+    try:
+        proc = subprocess.run(
+            ["gsr-cli", "-ipc", socket_path, "status"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=0.6,
+            text=True,
+            errors="replace",
+        )
+        if proc.returncode == 0 and (proc.stdout or "").strip().lower() == "running":
+            replay = True
+    except Exception:
+        replay = False
+
+    replay_uptime = None
+    try:
+        pids = sorted(int(e) for e in os.listdir("/proc") if e.isdigit())
+    except OSError:
+        pids = []
+    socket_b = socket_path.encode("utf-8", errors="replace")
+    for pid in pids:
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [a for a in raw.split(b"\x00") if a]
+        has_proc = False
+        for a in args:
+            base = os.path.basename(a.decode("utf-8", errors="replace"))
+            if base == "gpu-screen-recorder":
+                has_proc = True
+                break
+        if not has_proc:
+            continue
+        if socket_b not in args:
+            continue
+        replay_uptime = proc_uptime_at(pid)
+        if replay_uptime is not None:
+            break
+
+    recording = False
+    recording_elapsed = None
+    pidfile = os.path.join(runtime_dir(), "omarchy-screenrecord-pid")
+    if os.path.exists(pidfile):
+        txt = read_text(pidfile)
+        if txt is not None:
+            try:
+                pid = int(txt.strip())
+            except ValueError:
+                pid = -1
+            if pid > 0 and process_alive(pid) and is_recorder_pid(pid):
+                recording = True
+                recording_elapsed = proc_uptime_at(pid)
+
+    return {
+        "replay": replay,
+        "replay_uptime": replay_uptime,
+        "recording": recording,
+        "recording_elapsed": recording_elapsed,
+    }
+
+
+# --------------------------------------------------------------------- main
+def emit(payload):
+    global _running
+    try:
+        sys.stdout.write(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n")
+        sys.stdout.flush()
+        return True
+    except (BrokenPipeError, OSError):
+        _running = False
+        return False
+    except ValueError:
+        _running = False
+        return False
+
+
+def main():
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    prev_cpu = sample_cpu()
+    sleep_interruptible(0.1)
+    if not _running:
+        return 0
+    cur_cpu = sample_cpu()
+
+    while _running:
+        payload = collect_with_cpu(prev_cpu, cur_cpu)
+        if not emit(payload):
+            break
+        prev_cpu = cur_cpu
+        sleep_interruptible(1.0)
+        cur_cpu = sample_cpu()
+
+    return 0
+
+
+def collect_with_cpu(prev_cpu, cur_cpu):
+    cpu = cpu_percent(prev_cpu, cur_cpu)
+    cpu_temp = cpu_temperature()
+    gpu, gpu_temp, gpu_power = gpu_metrics()
+    ram_used, ram_total = ram_metrics()
+    socket_path = os.path.join(runtime_dir(), "gsr-replay.sock")
+    capture = capture_status(socket_path)
+    payload = {
+        "v": 1,
+        "cpu": cpu,
+        "cpu_temp": cpu_temp,
+        "gpu": gpu,
+        "gpu_temp": gpu_temp,
+        "gpu_power": gpu_power,
+        "ram_used": ram_used,
+        "ram_total": ram_total,
+        "capture": capture,
+    }
+    return payload
+
+
+if __name__ == "__main__":
+    sys.exit(main())

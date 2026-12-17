@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "oscar.gamebar",
+  "name": "Game Bar",
+  "version": "0.1.0",
+  "author": "Oscar",
+  "license": "MIT",
+  "description": "Overlay estilo Game Bar para Omarchy: captura y clips, audio, rendimiento, Spotify, Serein y sistema, con navegación por mando.",
+  "kinds": [
+    "service",
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "overlay": "GameBar.qml"
+  }
+}
